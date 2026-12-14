@@ -64,7 +64,7 @@ input[type=range]{flex:1;accent-color:var(--shield);height:44px}
 [hidden]{display:none!important}
 .prog{height:10px;border-radius:6px;background:rgba(255,255,255,.1);overflow:hidden;margin:12px 0}
 .prog i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--laser),var(--shield));transition:width .15s}
-#calRes{font-size:30px;min-height:44px}
+#tRes{font-size:30px;min-height:44px}
 </style>
 <div id="menu"><div class="card" id="main">
   <h1><b>Пиу</b>-<em>Бзз</em></h1>
@@ -79,22 +79,18 @@ input[type=range]{flex:1;accent-color:var(--shield);height:44px}
   <div class="row">
     <button id="bMic">🎤 Играть голосом</button>
     <button class="alt" id="bPlay">Без микрофона</button>
-    <button class="alt" id="bCal">Настроить голос</button>
+    <button class="alt" id="bTest">Проверить микрофон</button>
   </div>
   <p id="best" style="font-size:13px;margin-top:12px"></p>
 </div>
-<div class="card" id="cal" hidden>
-  <p id="calStep" style="margin:0;font-size:13px"></p>
-  <h2 style="font-size:30px;margin:4px 0 8px">Настройка голоса</h2>
-  <p id="calTx" style="color:var(--ink)"></p>
-  <div class="prog"><i id="calBar"></i></div>
-  <div id="calRes" class="big"></div>
-  <div class="row">
-    <span id="calDone" hidden style="display:contents"><button id="calGo">Играть</button><button class="alt" id="calRe">Записать заново</button></span>
-    <button class="alt" id="calSkip" hidden>Пропустить</button>
-    <button class="alt" id="calX">Назад</button>
-  </div>
-  <p style="font-size:13px">Лучше в наушниках: звуки игры из динамиков мешают микрофону. Образцы хранятся только в этом браузере.</p>
+<div class="card" id="test" hidden>
+  <h2 style="font-size:30px;margin:0 0 8px">Проверка микрофона</h2>
+  <p style="color:var(--ink)">Скажите «пиу» или протяните «бзззз». Пошумите, поговорите — увидите, что игра пропускает.</p>
+  <div class="prog"><i id="tLvl"></i></div>
+  <div id="tRes" class="big"></div>
+  <p id="tInfo" style="font-size:13px;min-height:22px"></p>
+  <div class="row"><button id="tGo">Играть</button><button class="alt" id="tBack">Назад</button></div>
+  <p style="font-size:13px">Лучше в наушниках: звуки игры из динамиков мешают микрофону. Ничего не записывается и не отправляется.</p>
 </div></div>
 
 <script>
@@ -145,161 +141,100 @@ function shoot(fromVoice){
  if(fromVoice)said('ПИУ!','#ff4f9a');
 }
 
-/* ---------- voice engine: spectral features + per-player calibration ---------- */
+/* ---------- voice engine: phonetic rules, no training ----------
+ «пиу»: one short voiced syllable whose timbre falls: lots of energy at 1.6–4 kHz at the start («и»),
+        almost none at the end («у»). Claps, clicks, hiss and most words fail one of these tests.
+ «бззз»: sustained frication: energy at 4–9 kHz comparable to the low band, held for 150 ms+. */
 let vmode='off';
-const NB=22;
-const A={an:null,fb:null,sr:48000,bins:[],hfBin:0,noise:-70,active:false,ev:null,below:0,above:0,hist:[],shield:false,lastSfx:0,level:0,model:null,cal:null,tap:null,test:false};
-try{const m=JSON.parse(localStorage.getItem('piu-model2')||'null');if(m&&m.v===2)A.model=m}catch(e){}
-const sv=()=>+$('sens').value; // 1..10
+const A={an:null,td:null,fd:null,sr:48000,hz:1,noise:null,noiseH:null,warm:0,hb:[],active:false,ev:null,quiet:0,above:0,bzRun:0,offRun:0,shield:false,lastSfx:0,level:0,test:false,last:null};
+const sv=()=>+$('sens').value; // 1 strict … 10 lenient
 async function micRaw(){
  if(A.an)return;
  const st=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:false,autoGainControl:false}});
  ensureAC();
- const src=AC.createMediaStreamSource(st),an=AC.createAnalyser();an.fftSize=2048;an.smoothingTimeConstant=0;src.connect(an);
- A.an=an;A.fb=new Float32Array(an.frequencyBinCount);A.sr=AC.sampleRate;
- const hz=A.sr/an.fftSize,lo=120,hi=Math.min(8000,A.sr*.45);A.bins=[];
- for(let i=0;i<=NB;i++)A.bins.push(Math.round(lo*Math.pow(hi/lo,i/NB)/hz));
- for(let i=1;i<A.bins.length;i++)if(A.bins[i]<=A.bins[i-1])A.bins[i]=A.bins[i-1]+1;
- A.hfBin=Math.round(3000/hz);vmode='raw';
+ const src=AC.createMediaStreamSource(st),an=AC.createAnalyser();an.fftSize=1024;an.smoothingTimeConstant=0;src.connect(an);
+ A.an=an;A.td=new Float32Array(an.fftSize);A.fd=new Float32Array(an.frequencyBinCount);A.sr=AC.sampleRate;A.hz=A.sr/an.fftSize;vmode='raw';
 }
-function feat(now){
- const fb=A.fb;A.an.getFloatFrequencyData(fb);
- const b=[];let tot=0,hf=0;
- for(let i=0;i<NB;i++){let p=0;const a=A.bins[i],z=A.bins[i+1];
-  for(let k=a;k<z;k++){const v=fb[k],q=v>-160?Math.pow(10,v/10):0;p+=q;if(k>=A.hfBin)hf+=q}
-  tot+=p;b.push(10*Math.log10(p/(z-a)+1e-14))}
- const E=10*Math.log10(tot+1e-14);let m=0;for(const v of b)m+=v;m/=NB;
- let cs=0,ws=0;for(let i=0;i<NB;i++){const w=Math.pow(10,(b[i]-m)/10);cs+=w*i;ws+=w}
- return {t:now,f:b.map(v=>Math.round((v-m)*10)/100),E,hf:hf/(tot+1e-14),c:cs/ws};
+function bandP(lo,hi){const a=Math.max(1,Math.round(lo/A.hz)),z=Math.min(A.fd.length,Math.round(hi/A.hz));let p=0;for(let k=a;k<z;k++){const v=A.fd[k];if(v>-160)p+=Math.pow(10,v/10)}return p+1e-14}
+function voicing(){ // normalized autocorrelation peak for pitch 70–400 Hz, on a 4x decimated signal
+ const t=A.td,n=t.length>>2,x=new Float32Array(n);for(let i=0;i<n;i++)x[i]=t[4*i]+t[4*i+1]+t[4*i+2]+t[4*i+3];
+ const fs=A.sr/4,l0=Math.floor(fs/400),l1=Math.min(n-8,Math.ceil(fs/70));let e0=0;for(let i=0;i<n;i++)e0+=x[i]*x[i];
+ let best=0,bl=0;for(let L=l0;L<=l1;L++){let s=0,e1=0;for(let i=0;i+L<n;i++){s+=x[i]*x[i+L];e1+=x[i+L]*x[i+L]}const r=s/Math.sqrt(e0*e1+1e-12);if(r>best){best=r;bl=L}}
+ return {v:best,f0:bl?fs/bl:0};
 }
-function isBzzFrame(fr){
- if(A.model){const best=[];
-  for(const p of A.model.fr){let d=0;for(let i=0;i<NB;i++){const x=fr.f[i]-p.f[i];d+=x*x}best.push([d,p.c])}
-  best.sort((x,y)=>x[0]-y[0]);let v=0;for(let i=0;i<7;i++)v+=best[i]?best[i][1]:0;return v>=5}
- return fr.hf>.45&&fr.c>NB*.6;
-}
+const db=p=>10*Math.log10(p);
 function voiceTick(now){
  if(!A.an)return;
- const fr=feat(now);
- const margin=15-sv(); // 5..14 dB above the noise floor
- const loud=fr.E>A.noise+margin;fr.l=loud;
- A.level=Math.max(0,Math.min(1,(fr.E-A.noise)/35));
+ A.an.getFloatTimeDomainData(A.td);A.an.getFloatFrequencyData(A.fd);
+ const Lw=bandP(200,1200),Mi=bandP(1600,4000),Hi=bandP(4000,9000),T=bandP(100,9000);
+ const E=db(T),margin=15-sv()*.9; // 6–14 dB above the noise floor
+ const fr={t:now,E,...voicing()};
+ const EH=db(Hi);
+ // noise floor = 15th percentile of the last ~4 s (ignores digital silence)
+ if(E>-125){A.hb.push([E,EH,db(Lw),db(Mi)]);if(A.hb.length>240)A.hb.shift()}
+ if(++A.warm%8===0&&A.hb.length>10){const q=i=>{const a=A.hb.map(x=>x[i]).sort((x,y)=>x-y);return a[Math.floor(a.length*.15)]};A.noise=q(0);A.noiseH=q(1);A.nL=q(2);A.nM=q(3)}
+ if(A.noise===null||A.hb.length<15)return;
+ // band levels with the steady background subtracted, so a fan or hum doesn't blur the timbre
+ const cl=(p,n)=>Math.max(p-Math.pow(10,n/10),p*.03);
+ const Lc=cl(Lw,A.nL),Mc=cl(Mi,A.nM),Hc=cl(Hi,A.noiseH);
+ fr.hm=db(Mc/Lc);fr.hl=db(Hc/Lc);fr.lo=db(Lw)>A.nL+12; // a voice always has energy below 1.2 kHz
+ const loud=E>A.noise+margin;fr.loud=loud;
+ A.level=Math.max(0,Math.min(1,(E-A.noise)/35));
+ // magnetic shield: sustained frication
+ const bz=loud&&fr.hl>-22+(5-sv())*1.2&&EH>A.noiseH+10;fr.bz=bz;
+ if(bz){A.bzRun++;A.offRun=0}else{A.bzRun=0;A.offRun++}
+ if(!A.shield&&A.bzRun>=10){A.shield=true;if(A.ev)A.ev.bz=true;onVoice('bzz')}
+ if(A.shield&&A.offRun>=4)A.shield=false;
+ // segment syllables
  if(!A.active){
-  A.noise=fr.E<A.noise?A.noise*.8+fr.E*.2:A.noise*.9993+fr.E*.0007;
-  const gated=now-A.lastSfx<140;
-  if(loud&&!gated){if(++A.above>=2){A.active=true;A.ev={t0:now,fr:[],bz:false};A.below=0;A.hist=[]}}else A.above=0;
+  if(loud&&now-A.lastSfx>140){if(++A.above>=2){A.active=true;A.ev={t0:now,fr:[],peak:E,bz:A.shield};A.quiet=0}}else A.above=0;
  }
  if(A.active){
-  A.ev.fr.push(fr);
-  if(!A.cal){
-   A.hist.push(loud&&isBzzFrame(fr)?1:0);if(A.hist.length>8)A.hist.shift();
-   const s=A.hist.reduce((a,b)=>a+b,0);
-   if(!A.shield&&s>=6){A.shield=true;A.ev.bz=true;onVoice('bzz')}
-   else if(A.shield&&s<=2)A.shield=false;
-  }
-  if(!loud){if(++A.below>=4)endEvent(false)}else A.below=0;
-  if(A.active&&now-A.ev.t0>(A.cal?7000:4000)&&!A.shield)endEvent(true);
+  const ev=A.ev;ev.peak=Math.max(ev.peak,E);
+  const q=!loud||E<ev.peak-22;
+  if(q){if(++A.quiet>=3)endEvent()}else{A.quiet=0}
+  if(A.active){ev.fr.push(fr);if(A.shield)ev.bz=true;if(now-ev.t0>2500)ev.long=true}
  }
- if(A.tap)A.tap(fr,now);
 }
-function endEvent(drop){
- const ev=A.ev;A.active=false;A.shield=false;A.hist=[];A.above=0;
- ev.fr.length=Math.max(0,ev.fr.length-A.below);A.below=0;
- ev.dur=ev.fr.length>1?ev.fr[ev.fr.length-1].t-ev.fr[0].t:0;
- if(A.cal){A.cal(ev);return}
- if(drop||ev.bz)return;
- onVoice(classify(ev));
+function endEvent(){
+ const ev=A.ev;A.active=false;A.above=0;
+ const fr=ev.fr.slice(0,Math.max(0,ev.fr.length-A.quiet+1));A.quiet=0;
+ if(ev.bz||ev.long)return;
+ const r=classify(fr);A.last=r.info;onVoice(r.ok?'piu':'none');
 }
-function seq(fr){
- const n=fr.length,L=16,Em=Math.max(...fr.map(x=>x.E)),out=[];
- for(let i=0;i<L;i++){const x=i*(n-1)/(L-1),a=Math.floor(x),b=Math.min(n-1,a+1),w=x-a,v=[];
-  for(let k=0;k<NB;k++)v.push(fr[a].f[k]*(1-w)+fr[b].f[k]*w);
-  v.push((fr[a].E*(1-w)+fr[b].E*w-Em)/12);out.push(v)}
- return out;
-}
-function dtw(a,b){
- const n=a.length,m=b.length,W=m+1,D=new Float64Array((n+1)*W).fill(1e9);D[0]=0;
- for(let i=1;i<=n;i++)for(let j=Math.max(1,i-5);j<=Math.min(m,i+5);j++){
-  let c=0;const p=a[i-1],q=b[j-1];for(let k=0;k<p.length;k++){const x=p[k]-q[k];c+=x*x}
-  D[i*W+j]=Math.sqrt(c)+Math.min(D[(i-1)*W+j],D[i*W+j-1],D[(i-1)*W+j-1])}
- return D[n*W+m]/(n+m);
-}
-function classify(ev){
- const d=ev.dur,fr=ev.fr;
- if(fr.length<4||d<60||d>900)return 'none';
- if(A.model){
-  const s=seq(fr);let bp=1e9,bo=1e9;
-  for(const t of A.model.ev){const x=dtw(s,t.s);if(t.c==='p'){if(x<bp)bp=x}else if(x<bo)bo=x}
-  return bp<bo*.95&&bp<A.model.pthr*(.6+sv()*.1)?'piu':'none';
- }
- const k=Math.max(1,Math.floor(fr.length/3)),avg=(a,key)=>a.reduce((s,x)=>s+x[key],0)/a.length;
- return d>=90&&d<=650&&avg(fr,'hf')<.35&&avg(fr.slice(0,k),'c')-avg(fr.slice(-k),'c')>1.5?'piu':'none';
+function classify(fr){
+ const info={};
+ const dur=fr.length>1?fr[fr.length-1].t-fr[0].t:0;info.dur=Math.round(dur);
+ const vf=fr.filter(f=>f.loud&&f.lo&&f.v>.45&&f.f0>70&&f.f0<450);info.voiced=fr.length?Math.round(vf.length/fr.length*100):0;
+ if(dur<90||dur>650)return{ok:false,info:{...info,why:dur<90?'слишком коротко':'слишком длинно'}};
+ if(vf.length<4||vf.length<fr.length*.45)return{ok:false,info:{...info,why:'не голос'}};
+ const fz=fr.filter(f=>f.bz).length/fr.length;
+ if(fz>.4)return{ok:false,info:{...info,why:'шипение'}};
+ const k=Math.max(2,Math.round(vf.length*.35));
+ const st=Math.max(...vf.slice(0,k).map(f=>f.hm)),en=vf.slice(-k).reduce((s,f)=>s+f.hm,0)/k;
+ info.drop=Math.round(st-en);
+ const need=11-sv()*.8; // 10.2 … 3 dB
+ if(st-en<need)return{ok:false,info:{...info,why:'тембр не «и→у»'}};
+ return{ok:true,info};
 }
 function onVoice(r){
- if(A.test){calRes(r==='piu'?'ПИУ ✓':r==='bzz'?'БЗЗ ✓':'— не похоже',r==='piu'?'#ff4f9a':r==='bzz'?'#5ef2ff':'#a59fcf');return}
+ if(A.test){showTest(r);return}
  if(r==='piu')shoot(true);else if(r==='bzz')said('БЗЗЗ','#5ef2ff');
  $('vmode').textContent=r==='piu'?'пиу ✓':r==='bzz'?'бзз ✓':'не понял';
 }
 
-/* ---------- calibration ---------- */
-let cal=null;
-const tx=t=>$('calTx').textContent=t,prog=p=>$('calBar').style.width=Math.min(100,p*100)+'%';
-function calRes(t,c){const r=$('calRes');r.textContent=t;r.style.color=c||''}
-function openCal(){
- $('main').hidden=true;$('cal').hidden=false;$('calDone').hidden=true;A.test=false;
- cal={st:-1,P:[],O:[],Bfr:[],Ofr:[],E:[]};calNext();
+/* ---------- mic check screen ---------- */
+function showTest(r){
+ const el=$('tRes');el.textContent=r==='piu'?'ПИУ ✓':r==='bzz'?'БЗЗ ✓':'— не то';
+ el.style.color=r==='piu'?'#ff4f9a':r==='bzz'?'#5ef2ff':'#a59fcf';
+ const i=A.last;if(r!=='bzz'&&i)$('tInfo').textContent=[i.why?'причина: '+i.why:'',i.dur!=null?'длит. '+i.dur+' мс':'',i.voiced!=null?'голос '+i.voiced+'%':'',i.drop!=null?'спад тембра '+i.drop+' дБ':''].filter(Boolean).join(' · ');
+ else if(r==='bzz')$('tInfo').textContent='шипящий звук держится — щит';
 }
-function calNext(){
- cal.st++;cal.t0=performance.now();prog(0);calRes('');
- const st=cal.st;$('calStep').textContent=st<4?'Шаг '+(st+1)+' из 4':'';
- A.cal=st>=1&&st<=3?calEvent:null;
- A.tap=st===0||st===3?calTap:null;
- if(st===0)tx('Тишина: секунду ничего не говорите — замеряю фоновый шум.');
- else if(st===1)tx('Скажите «пиу» 5 раз, с паузой около секунды. Так же, как будете говорить в игре.');
- else if(st===2)tx('Протяните «бзззззз» — всего около 3 секунд, можно в 2–3 захода.');
- else if(st===3)tx('Посторонние звуки, 7 секунд: скажите пару обычных фраз, хлопните, кашляните, постучите по столу. Игра научится их не путать.');
- else calFinish();
- $('calSkip').hidden=st!==3;
-}
-function calTap(fr,now){
- const el=now-cal.t0;
- if(cal.st===0){cal.E.push(fr.E);prog(el/1200);if(el>1200){const s=cal.E.slice().sort((a,b)=>a-b);A.noise=s[Math.floor(s.length/2)];calNext()}}
- else if(cal.st===3){prog(el/7000);if(el>7000)calNext()}
-}
-function calEvent(ev){
- if(cal.st===1){
-  if(ev.fr.length>=4&&ev.dur>=60&&ev.dur<=900){cal.P.push(ev.fr);calRes('пиу '+cal.P.length+' из 5','#ff4f9a');prog(cal.P.length/5);if(cal.P.length>=5)setTimeout(calNext,400)}
-  else calRes(ev.dur>900?'Слишком длинно — коротко: «пиу»':'Не расслышал, ещё раз','#ffb23e');
- }else if(cal.st===2){
-  if(ev.dur>400){const f=ev.fr.slice(5).filter(x=>x.l);cal.Bfr.push(...f);prog(cal.Bfr.length/150);calRes('бзз: '+Math.min(100,Math.round(cal.Bfr.length/1.5))+'%','#5ef2ff');if(cal.Bfr.length>=150)setTimeout(calNext,300)}
-  else calRes('Дольше, протяжно: «бзззззз»','#ffb23e');
- }else if(cal.st===3){if(ev.fr.length>=3){cal.O.push(ev.fr);cal.Ofr.push(...ev.fr.filter(x=>x.l))}calRes('звуков записано: '+cal.O.length,'#a59fcf')}
-}
-function pick(a,n){if(a.length<=n)return a;const out=[],st=a.length/n;for(let i=0;i<n;i++)out.push(a[Math.floor(i*st)]);return out}
-function calFinish(){
- A.cal=null;A.tap=null;
- const ev=[];
- cal.P.forEach(f=>ev.push({c:'p',s:seq(f)}));
- cal.O.forEach(f=>{if(f.length>=4)ev.push({c:'o',s:seq(f)})});
- for(let i=0;i+18<=cal.Bfr.length;i+=18)ev.push({c:'b',s:seq(cal.Bfr.slice(i,i+18))});
- const ps=ev.filter(t=>t.c==='p');let mx=0;
- ps.forEach((a,i)=>{let m=1e9;ps.forEach((b,j)=>{if(i!==j)m=Math.min(m,dtw(a.s,b.s))});mx=Math.max(mx,m)});
- const fr=[];
- pick(cal.Bfr,220).forEach(x=>fr.push({f:x.f,c:1}));
- pick(cal.Ofr.concat(...cal.P.map(p=>p.filter(x=>x.l))),330).forEach(x=>fr.push({f:x.f,c:0}));
- const r2=a=>a.map(v=>Math.round(v*100)/100);
- A.model={v:2,pthr:Math.max(.2,mx*1.5),ev:ev.map(t=>({c:t.c,s:t.s.map(r2)})),fr};
- try{localStorage.setItem('piu-model2',JSON.stringify(A.model))}catch(e){}
- tx('Готово! Проверьте: скажите «пиу», протяните «бззз» и пошумите посторонним — смотрите, что распознаётся.');
- calRes('слушаю…','#a59fcf');A.test=true;$('calDone').hidden=false;$('calStep').textContent='Проверка';
-}
-let testShieldOn=false;
-setInterval(()=>{if(A.test){if(A.shield&&!testShieldOn)calRes('БЗЗ ✓','#5ef2ff');testShieldOn=A.shield}},50);
-$('calRe').addEventListener('click',openCal);
-$('calSkip').addEventListener('click',calNext);
-$('calGo').addEventListener('click',()=>{A.test=false;$('cal').hidden=true;$('main').hidden=false;start()});
-$('calX').addEventListener('click',()=>{A.cal=null;A.tap=null;A.test=false;$('cal').hidden=true;$('main').hidden=false});
-$('bCal').addEventListener('click',async()=>{ensureAC();try{await micRaw();openCal()}catch(e){$('mstat').textContent='Нет доступа к микрофону в этом браузере.'}});
+function openTest(){$('main').hidden=true;$('test').hidden=false;A.test=true;$('tRes').textContent='слушаю…';$('tRes').style.color='#a59fcf';$('tInfo').textContent=''}
+function closeTest(){A.test=false;$('test').hidden=true;$('main').hidden=false}
+$('tGo').addEventListener('click',()=>{closeTest();start()});
+$('tBack').addEventListener('click',closeTest);
+$('bTest').addEventListener('click',async()=>{ensureAC();try{await micRaw();openTest()}catch(e){$('mstat').textContent='Нет доступа к микрофону в этом браузере.'}});
 
 /* ---------- voice: Claude dictation (inside the artifact) ---------- */
 let dict=null,shotCount=0,bzCount=0;
@@ -326,13 +261,13 @@ $('bMic').addEventListener('click',async()=>{
    start();return}catch(e){}
  }
  if(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){
-  try{await micRaw();if(A.model)start();else openCal();return}catch(e){}
+  try{await micRaw();start();return}catch(e){}
  }
  $('mstat').textContent='Здесь браузер не даёт микрофон. Откройте игру в Chrome или скачанным файлом — или играйте без голоса.';
 });
 $('bPlay').addEventListener('click',()=>{ensureAC();start()});
 
-function start(){A.test=false;A.cal=null;A.tap=null;reset();S.on=true;$('menu').style.display='none';shotCount=bzCount=0}
+function start(){A.test=false;reset();S.on=true;$('menu').style.display='none';shotCount=bzCount=0}
 function gameOver(){
  S.over=true;if(S.score>best){best=S.score;try{localStorage.setItem('piu-best',best)}catch(e){}}
  showBest();$('sub').textContent='Корабль разбит. Счёт: '+S.score+'. Ещё раз?';
@@ -450,7 +385,7 @@ function loop(now){
  update(dt,now);draw(now/1000);
  $('score').textContent=S.score;$('lives').textContent='♥'.repeat(Math.max(0,S.lives))||'—';
  $('en').style.width=S.energy+'%';$('en').style.background=S.energy<15?'#ff3b3b':'';
- $('lvl').style.width=A.level*100+'%';
+ $('lvl').style.width=A.level*100+'%';$('tLvl').style.width=A.level*100+'%';
  requestAnimationFrame(loop);
 }
 requestAnimationFrame(loop);
